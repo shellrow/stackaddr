@@ -1,192 +1,189 @@
-//! Protocol segment
-//!
-//! Defines the `Protocol` enum, which represents individual protocols
-//! used in layered network addressing. These include:
-//!
-//! - **Link-layer**: e.g. `/mac/aa:bb:cc:dd:ee:ff`
-//! - **Network-layer**: e.g. `/ip4/`, `/ip6/`
-//! - **Transport-layer**: e.g. `/tcp/`, `/udp/`, `/tls/`, `/quic/`
-//! - **Application-layer**: e.g. `/http/`, `/wtr/`, `/webrtc/`, `/onion/...`
-//!
-//! All variants serialize to a self-describing string form via `Display`, e.g.
-//! `/ip4/192.168.0.1/tcp/443/tls/http`.
-//!
-//! This enum is designed for composability within a [`StackAddr`](crate::StackAddr).
-
-use mac_addr::MacAddr;
-use std::{
+use crate::{
+    ErrorKind, Layer, MacAddr, MacAddr8,
+    codec::{Escaped, Fields},
+};
+use alloc::string::String;
+use core::{
     fmt,
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
-#[cfg(feature = "serde")]
-use serde::{Deserialize, Serialize};
-
-/// A protocol segment used to build layered network addresses.
-///
-/// Each variant represents a well-known protocol at different layers (L2-L7),
-/// or a custom protocol. All variants are rendered as `/<name>/<value>` strings.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub enum Protocol {
-    /// MAC address (layer 2)
-    Mac(MacAddr),
-    /// IPv4 address (layer 3)
-    Ip4(Ipv4Addr),
-    /// IPv6 address (layer 3)
-    Ip6(Ipv6Addr),
-    /// DNS (unspecified family)
-    Dns(String),
-    /// DNS (IPv4)
-    Dns4(String),
-    /// DNS (IPv6)
-    Dns6(String),
-    /// TCP port (layer 4)
-    Tcp(u16),
-    /// UDP port (layer 4)
-    Udp(u16),
-    /// TLS (over TCP)
-    Tls,
-    /// QUIC (over UDP)
-    Quic,
-    /// HTTP protocol
-    Http,
-    /// HTTPS (alias for `/tls/http`)
-    Https,
-    /// WebSocket (with port)
-    Ws(u16),
-    /// Secure WebSocket (with port)
-    Wss(u16),
-    /// WebTransport (over QUIC or HTTP/3)
-    WebTransport(u16),
-    /// WebRTC
-    WebRTC,
-    /// Tor Onion address (v2 or v3)
-    Onion(String),
-    /// Arbitrary custom protocol
-    Custom(String),
-}
-
-impl fmt::Display for Protocol {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        use Protocol::*;
-        match self {
-            Ip4(addr) => write!(f, "/ip4/{}", addr),
-            Ip6(addr) => write!(f, "/ip6/{}", addr),
-            Dns(name) => write!(f, "/dns/{}", name),
-            Dns4(name) => write!(f, "/dns4/{}", name),
-            Dns6(name) => write!(f, "/dns6/{}", name),
-            Mac(addr) => write!(f, "/mac/{}", addr),
-            Tcp(port) => write!(f, "/tcp/{}", port),
-            Udp(port) => write!(f, "/udp/{}", port),
-            Tls => write!(f, "/tls"),
-            Quic => write!(f, "/quic"),
-            Http => write!(f, "/http"),
-            Https => write!(f, "/https"),
-            Ws(port) => write!(f, "/ws/{}", port),
-            Wss(port) => write!(f, "/wss/{}", port),
-            WebTransport(port) => write!(f, "/wtr/{}", port),
-            WebRTC => write!(f, "/webrtc"),
-            Onion(addr) => write!(f, "/onion/{}", addr),
-            Custom(name) => write!(f, "/custom/{}", name),
+// Keep spelling, arity, layer and text conversion in the same registry.
+// Typed values use their native Display, text values are percent-escaped.
+macro_rules! protocols {
+    (
+        typed { $( $(#[$tdoc:meta])* $variant:ident($ty:ty) = $tag:literal, $layer:ident, $read:ident; )* }
+        text { $( $(#[$sdoc:meta])* $text:ident = $word:literal, $role:ident; )* }
+        markers { $( $(#[$mdoc:meta])* $marker:ident = $flag:literal, $level:ident; )* }
+    ) => {
+        /// A protocol marker or addressing parameter.
+        ///
+        /// Parsing checks individual values. Call [`Protocol::validate`] on manually
+        /// constructed values or [`crate::StackAddr::new`] to check an entire stack.
+        /// In a fragment the transport may be omitted. Where specified, it must
+        /// agree with the higher layers described below.
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        #[non_exhaustive]
+        pub enum Protocol {
+            $( $(#[$tdoc])* #[doc = concat!("`/", $tag, "/<value>`")]
+               $variant($ty), )*
+            $( $(#[$sdoc])* #[doc = concat!("`/", $word, "/<text>`")]
+               $text(String), )*
+            $( $(#[$mdoc])* #[doc = concat!("`/", $flag, "`")]
+               $marker, )*
+            /// Named extension at any layer, encoded as `/x/<layer>/<name>/<value>`.
+            Extension {
+                /// Where this extension belongs in the stack.
+                layer: Layer,
+                /// Nonempty protocol name, independent of built-in tags.
+                name: String,
+                /// Opaque text, possibly empty.
+                value: String,
+            },
         }
-    }
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub enum TransportProtocol {
-    /// TCP port
-    Tcp(u16),
-    /// UDP port
-    Udp(u16),
-    /// TLS (over TCP)
-    TlsTcp(u16),
-    /// QUIC (over UDP)
-    Quic(u16),
-    /// WebSocket with port
-    Ws(u16),
-    /// Secure WebSocket with port
-    Wss(u16),
-    /// WebTransport with port
-    WebTransport(u16),
-}
+        impl Protocol {
+            /// The addressing layer occupied by this protocol.
+            pub const fn layer(&self) -> Layer {
+                match self {
+                    $( Self::$variant(_) => Layer::$layer, )*
+                    $( Self::$text(_) => Layer::$role, )*
+                    $( Self::$marker => Layer::$level, )*
+                    Self::Extension { layer, .. } => *layer,
+                }
+            }
 
-impl TransportProtocol {
-    /// Get the port number associated with the transport protocol.
-    pub fn port(&self) -> u16 {
-        match self {
-            TransportProtocol::Tcp(p)
-            | TransportProtocol::Udp(p)
-            | TransportProtocol::TlsTcp(p)
-            | TransportProtocol::Quic(p)
-            | TransportProtocol::Ws(p)
-            | TransportProtocol::Wss(p)
-            | TransportProtocol::WebTransport(p) => *p,
+            /// The wire tag without a leading slash. Extensions always use `x`.
+            pub const fn tag(&self) -> &'static str {
+                match self {
+                    $( Self::$variant(_) => $tag, )*
+                    $( Self::$text(_) => $word, )*
+                    $( Self::$marker => $flag, )*
+                    Self::Extension { .. } => "x",
+                }
+            }
+
+            pub(crate) fn parse_fields(tag: &str, fields: &mut Fields<'_>) -> Result<Self, ErrorKind> {
+                Ok(match tag {
+                    $( $tag => Self::$variant(fields.$read($tag)?), )*
+                    $( $word => Self::$text(fields.text($word)?), )*
+                    $( $flag => Self::$marker, )*
+                    "x" => Self::Extension {
+                        layer: Layer::try_from(fields.number::<u8>("layer")?)?,
+                        name: fields.text("extension name")?,
+                        value: fields.text("extension value")?,
+                    },
+                    _ => return Err(ErrorKind::UnknownProtocol(tag.into())),
+                })
+            }
         }
-    }
-    /// Check if the transport protocol is secure. (by TLS)
-    pub fn is_secure(&self) -> bool {
-        matches!(
-            self,
-            TransportProtocol::TlsTcp(_)
-                | TransportProtocol::Quic(_)
-                | TransportProtocol::Wss(_)
-                | TransportProtocol::WebTransport(_)
-        )
-    }
-}
 
-impl fmt::Display for TransportProtocol {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        use TransportProtocol::*;
-        match self {
-            Tcp(port) => write!(f, "tcp/{}", port),
-            Udp(port) => write!(f, "udp/{}", port),
-            TlsTcp(port) => write!(f, "tls/tcp/{}", port),
-            Quic(port) => write!(f, "quic/{}", port),
-            Ws(port) => write!(f, "ws/{}", port),
-            Wss(port) => write!(f, "wss/{}", port),
-            WebTransport(port) => write!(f, "wtr/{}", port),
+        impl fmt::Display for Protocol {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("/")?;
+                f.write_str(self.tag())?;
+                match self {
+                    $( Self::$variant(value) => write!(f, "/{value}"), )*
+                    $( Self::$text(value) => write!(f, "/{}", Escaped(value)), )*
+                    $( Self::$marker => Ok(()), )*
+                    Self::Extension { layer, name, value } =>
+                        write!(f, "/{}/{}/{}", layer.number(), Escaped(name), Escaped(value)),
+                }
+            }
         }
+    };
+}
+
+protocols! {
+    typed {
+        /// EUI-48 address with six colon-separated pairs of hex digits.
+        Mac(MacAddr) = "mac", Link, mac;
+        /// EUI-64 address with eight colon-separated pairs of hex digits.
+        Mac8(MacAddr8) = "mac8", Link, mac8;
+        /// VLAN ID from 1 through 4094. Multiple tags preserve their order.
+        Vlan(u16) = "vlan", Link, number;
+        /// IPv4 literal.
+        Ip4(Ipv4Addr) = "ip4", Network, parsed;
+        /// IPv6 literal without brackets or a zone suffix.
+        Ip6(Ipv6Addr) = "ip6", Network, parsed;
+        /// Numeric scope ID for a preceding IPv6 literal.
+        Scope(u32) = "scope", Network, number;
+        /// Socket flow information for a preceding IPv6 literal.
+        FlowInfo(u32) = "flowinfo", Network, number;
+        /// TCP port, including zero.
+        Tcp(u16) = "tcp", Transport, number;
+        /// UDP port, including zero.
+        Udp(u16) = "udp", Transport, number;
+        /// SCTP port, including zero.
+        Sctp(u16) = "sctp", Transport, number;
+        /// DCCP port, including zero.
+        Dccp(u16) = "dccp", Transport, number;
+    }
+    text {
+        /// Nonempty interface name. Socket conversion does not bind it.
+        Interface = "if", Link;
+        /// DNS hostname for either IP family. A final dot is allowed.
+        Dns = "dns", Network;
+        /// DNS hostname restricted to IPv4 results.
+        Dns4 = "dns4", Network;
+        /// DNS hostname restricted to IPv6 results.
+        Dns6 = "dns6", Network;
+        /// Opaque, nonempty onion service identifier. No system lookup is available.
+        Onion = "onion", Network;
+        /// Nonempty application-defined session identifier.
+        Session = "session", Session;
+        /// ASCII server name without a trailing dot or IP literal.
+        Sni = "sni", Presentation;
+        /// One UTF-8 protocol identifier of 1 to 255 bytes. May repeat in preference order.
+        Alpn = "alpn", Presentation;
+        /// Nonempty application protocol name. Use an extension for other layers.
+        Custom = "custom", Application;
+    }
+    markers {
+        /// QUIC over UDP, including its TLS negotiation.
+        Quic = "quic", Session;
+        /// TLS over a stream transport.
+        Tls = "tls", Presentation;
+        /// Datagram TLS.
+        Dtls = "dtls", Presentation;
+        /// Noise handshake. Mutually exclusive with TLS, DTLS, QUIC, SNI and ALPN.
+        Noise = "noise", Presentation;
+        /// HTTP without an explicit version.
+        Http = "http", Application;
+        /// HTTP with implicit TLS.
+        Https = "https", Application;
+        /// HTTP/2 over TCP.
+        Http2 = "http2", Application;
+        /// HTTP/3 over QUIC.
+        Http3 = "http3", Application;
+        /// WebSocket.
+        Ws = "ws", Application;
+        /// WebSocket with implicit TLS.
+        Wss = "wss", Application;
+        /// WebTransport over HTTP/3.
+        WebTransport = "wtr", Application;
+        /// WebRTC.
+        WebRtc = "webrtc", Application;
+        /// gRPC.
+        Grpc = "grpc", Application;
+        /// MQTT.
+        Mqtt = "mqtt", Application;
+        /// Constrained Application Protocol.
+        Coap = "coap", Application;
+        /// SSH over TCP.
+        Ssh = "ssh", Application;
+        /// SMTP over TCP.
+        Smtp = "smtp", Application;
+        /// FTP over TCP.
+        Ftp = "ftp", Application;
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_display_macaddr() {
-        use mac_addr::MacAddr;
-        let mac = MacAddr::new(0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff);
-        let proto = vec![
-            Protocol::Mac(mac),
-            Protocol::Ip4("192.168.10.10".parse().unwrap()),
-        ];
-        let text = proto.iter().map(|p| p.to_string()).collect::<String>();
-        assert_eq!(text, "/mac/aa:bb:cc:dd:ee:ff/ip4/192.168.10.10");
-    }
-
-    #[test]
-    fn test_display_ip4_quic() {
-        let proto = vec![
-            Protocol::Ip4("127.0.0.1".parse().unwrap()),
-            Protocol::Udp(4433),
-            Protocol::Quic,
-        ];
-        let text = proto.iter().map(|p| p.to_string()).collect::<String>();
-        assert_eq!(text, "/ip4/127.0.0.1/udp/4433/quic");
-    }
-
-    #[test]
-    fn test_display_ip6_tcp_https() {
-        let proto = vec![
-            Protocol::Ip6("::1".parse().unwrap()),
-            Protocol::Tcp(443),
-            Protocol::Https,
-        ];
-        let text = proto.iter().map(|p| p.to_string()).collect::<String>();
-        assert_eq!(text, "/ip6/::1/tcp/443/https");
+impl From<IpAddr> for Protocol {
+    fn from(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(v4) => Self::Ip4(v4),
+            IpAddr::V6(v6) => Self::Ip6(v6),
+        }
     }
 }

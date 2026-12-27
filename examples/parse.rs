@@ -1,25 +1,28 @@
-//! Parse a stack address passed as a command-line argument.
-//!
-//! Example:
-//! $ cargo run --example parse -- "/ip4/127.0.0.1/tcp/443/http"
-//! ✅ Parsed: /ip4/127.0.0.1/tcp/443/http
+//! Run with `cargo run --example parse -- /ip4/127.0.0.1/tcp/443/tls/http`.
 
 use stackaddr::StackAddr;
-use std::env;
+use std::{env, process::ExitCode};
 
-fn main() {
-    let arg = env::args().nth(1).unwrap_or_else(|| {
-        eprintln!("❌ Usage: cargo run --example parse -- \"/ip4/127.0.0.1/tcp/443/http\"");
-        std::process::exit(1);
-    });
-
-    match arg.parse::<StackAddr>() {
+fn main() -> ExitCode {
+    let Some(text) = env::args_os().nth(1) else {
+        eprintln!("Usage: cargo run --example parse -- <address>");
+        return ExitCode::FAILURE;
+    };
+    let Some(text) = text.to_str() else {
+        eprintln!("The address must be valid UTF-8.");
+        return ExitCode::FAILURE;
+    };
+    match text.parse::<StackAddr>() {
         Ok(addr) => {
-            println!("✅ Parsed: {}", addr);
+            println!("{addr}");
+            if let Some(socket) = addr.socket_addr() {
+                println!("Socket address: {socket}");
+            }
+            ExitCode::SUCCESS
         }
-        Err(e) => {
-            eprintln!("❌ Parse error: {}", e);
-            std::process::exit(1);
+        Err(error) => {
+            eprintln!("Invalid address at {error}");
+            ExitCode::FAILURE
         }
     }
 }

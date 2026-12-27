@@ -1,22 +1,31 @@
-//! This example demonstrates how to create a `StackAddr` with multiple protocols and an identity.
+//! Build and inspect a complete L2 through L7 address.
 
-use bytes::Bytes;
-use stackaddr::{Identity, MacAddr, Protocol, StackAddr};
+use stackaddr::{Identity, Protocol, StackAddr};
 
-fn random_bytes32() -> Bytes {
-    use rand::RngCore;
-    let mut buf = [0u8; 32];
-    rand::rng().fill_bytes(&mut buf);
-    Bytes::copy_from_slice(&buf)
-}
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let addr = StackAddr::builder()
+        .with(Protocol::Mac("02:00:00:00:00:01".parse()?))
+        .with(Protocol::Vlan(20))
+        .with_ip([192, 0, 2, 10])
+        .with_udp(443)
+        .with(Protocol::Quic)
+        .with(Protocol::Sni("example.org".into()))
+        .with(Protocol::Alpn("h3".into()))
+        .with(Protocol::Http3)
+        .with_path("images")
+        .with_path("logo 1.png")
+        .with(Identity::NodeId([42; 32]))
+        .with_meta("env", "test")
+        .build()?;
 
-fn main() {
-    let addr = StackAddr::empty()
-        .with_protocol(Protocol::Mac(MacAddr::from_hex_format("aa:bb:cc:dd:ee:ff")))
-        .with_protocol(Protocol::Ip4("192.168.10.10".parse().unwrap()))
-        .with_protocol(Protocol::Udp(4433))
-        .with_protocol(Protocol::Quic)
-        .with_identity(Identity::NodeId(random_bytes32()));
-
-    println!("{}", addr);
+    println!("{addr}");
+    for layer in addr.layers() {
+        print!("{layer} ");
+        for segment in addr.at_layer(layer) {
+            print!("{segment}");
+        }
+        println!();
+    }
+    assert_eq!(addr.to_string().parse::<StackAddr>()?, addr);
+    Ok(())
 }
